@@ -17,3 +17,4 @@ cpu/ygg_simde
 build/
 dist/
 yggdrasil_paper/
+experiments/

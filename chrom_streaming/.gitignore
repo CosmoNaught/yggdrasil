@@ -1,6 +1,0 @@
-# generated: rerun prep_real.sh / run_real.sh
-build/
-real/
-results_*/
-ygg_stream
-ygg_stream_simde

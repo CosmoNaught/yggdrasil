@@ -25,7 +25,9 @@
 static const char *kUsage =
     "usage: ygg logits model.bin x.i32 nwin T out.f32        logits (nwin, T, V) f32, zero state at every window\n"
     "       ygg score  model.bin x.i32 y.i32 nwin T          bits per token of the targets y\n"
-    "       ygg time   model.bin x.i32 [--seg S] [--warm K]  ns per token with the full output distribution, state "
+    "       ygg bits   model.bin x.u8 reset.u8 out.f32       per-target bits, reset before consuming x[t]\n"
+    "       ygg stream model.bin < x.u8 > out.f32           continuous scores, memory samples on stderr\n"
+    "       ygg time   model.bin x.i32 [--seg S] [--warm K] [--trace PATH]  ns per token with the full output distribution, state "
     "carried\n";
 
 constexpr int kMaxLayers = 8;               // export.LIMITS
@@ -496,12 +498,86 @@ static void check_tokens(const std::vector<int32_t> &tok, int V) {
 
 // ---------------------------------------------------------------------------------------------------- commands
 
+static double target_nll(const float *lg, int V, int target) {
+    double mx = -1e300;
+    for (int c = 0; c < V; c++) mx = std::max(mx, (double)lg[c]);
+    double se = 0;
+    for (int c = 0; c < V; c++) se += exp((double)lg[c] - mx);
+    return log(se) + mx - (double)lg[target];
+}
+
+static std::vector<uint8_t> read_u8(const char *path) {
+    FILE *f = fopen(path, "rb");
+    if (!f || fseek(f, 0, SEEK_END)) die("cannot open or seek %s", path);
+    const long n = ftell(f);
+    if (n < 2) die("%s: need at least two tokens", path);
+    rewind(f);
+    std::vector<uint8_t> v(n);
+    if (fread(v.data(), 1, v.size(), f) != v.size()) die("%s: short read", path);
+    fclose(f);
+    return v;
+}
+
+// bits: argv = model x reset out. Predict the target before applying its input reset.
+static int cmd_bits(const Model &m, StepFn fn, State &st, char **argv) {
+    const auto x = read_u8(argv[1]), rs = read_u8(argv[2]);
+    if (rs.size() != x.size()) die("reset mask length differs from token count");
+    for (auto v : x) if (v >= m.vocab) die("token %d out of range", v);
+    std::vector<float> out(x.size());
+    out[0] = NAN;
+    const double start = now();
+    for (size_t t = 0; t < x.size(); t++) {
+        if (t) out[t] = (float)(target_nll(st.lg, m.vocab, x[t]) / log(2.0));
+        if (rs[t]) reset(m, st);
+        fn(m, st, x[t]);
+    }
+    const double seconds = now() - start;
+    FILE *f = fopen(argv[3], "wb");
+    if (!f || fwrite(out.data(), sizeof(float), out.size(), f) != out.size() || fclose(f))
+        die("failed to write %s", argv[3]);
+    printf("ygg bits tokens=%zu seconds=%.9f cpu=%d\n", x.size(), seconds, sched_getcpu());
+    return 0;
+}
+
+// Sample only this Linux process. VmHWM includes model loading and any temporary allocations.
+static void memory_sample(size_t tokens) {
+    FILE *f = fopen("/proc/self/status", "r");
+    if (!f) die("cannot read /proc/self/status");
+    char line[256];
+    long rss = -1, high = -1;
+    while (fgets(line, sizeof(line), f)) {
+        if (!strncmp(line, "VmRSS:", 6)) rss = atol(line + 6);
+        if (!strncmp(line, "VmHWM:", 6)) high = atol(line + 6);
+    }
+    fclose(f);
+    if (rss < 0 || high < 0) die("missing process memory statistics");
+    fprintf(stderr, "%zu,%ld,%ld\n", tokens, rss, high);
+}
+
+// No seeking, input length, reset vector or output array. Only stdio buffers and recurrent state.
+static int cmd_stream(const Model &m, StepFn fn, State &st) {
+    size_t n = 0;
+    fprintf(stderr, "tokens,rss_kib,peak_kib\n");
+    memory_sample(n);
+    for (int x; (x = getc(stdin)) != EOF; ) {
+        if (x >= m.vocab) die("token %d out of range", x);
+        const float b = n ? (float)(target_nll(st.lg, m.vocab, x) / log(2.0)) : NAN;
+        fn(m, st, x);
+        if (fwrite(&b, sizeof(b), 1, stdout) != 1) die("cannot write stream");
+        if (++n % 1000000 == 0) memory_sample(n);
+    }
+    if (ferror(stdin) || fflush(stdout)) die("stream I/O failed");
+    if (n % 1000000) memory_sample(n);
+    return 0;
+}
+
 // logits: argv = model x nwin T out; score: argv = model x y nwin T
 static int cmd_logits_score(const Model &m, StepFn fn, State &st, bool score, char **argv) {
     const int nw = atoi(argv[score ? 3 : 2]), T = atoi(argv[score ? 4 : 3]), V = m.vocab;
     const std::vector<int32_t> tok = read_i32(argv[1], (size_t)nw * T);
     const std::vector<int32_t> tgt = score ? read_i32(argv[2], (size_t)nw * T) : std::vector<int32_t>();
     check_tokens(tok, V);
+    if (score) check_tokens(tgt, V);
     std::vector<float> out(score ? 0 : (size_t)nw * T * V);
     double nll = 0; const double t0 = now();
     for (int s = 0; s < nw; s++) {
@@ -511,9 +587,7 @@ static int cmd_logits_score(const Model &m, StepFn fn, State &st, bool score, ch
             fn(m, st, tok[i]);
             if (!score) { memcpy(&out[i * V], st.lg, 4 * V); continue; }
             // double precision: score is the reference number, softmax() the fast f32 path that time measures
-            double mx = -1e300; for (int c = 0; c < V; c++) mx = st.lg[c] > mx ? st.lg[c] : mx;
-            double se = 0; for (int c = 0; c < V; c++) se += exp((double)st.lg[c] - mx);
-            nll += log(se) + mx - (double)st.lg[tgt[i]];
+            nll += target_nll(st.lg, V, tgt[i]);
         }
     }
     if (score) { printf("ygg score windows=%d T=%d bpc=%.6f secs=%.2f\n", nw, T, nll / ((double)nw * T) / log(2.0), now() - t0); return 0; }
@@ -524,15 +598,18 @@ static int cmd_logits_score(const Model &m, StepFn fn, State &st, bool score, ch
     return 0;
 }
 
-// argv = model x [--seg S] [--warm K], argc counted from model
+// argv = model x [--seg S] [--warm K] [--trace PATH], argc counted from model
 static int cmd_time(const Model &m, StepFn fn, State &st, int argc, char **argv) {
-    int seg = 10000; long warm = -1;
+    int seg = 10000; long warm = -1; const char *trace = nullptr;
     for (int i = 2; i < argc; i++) {
         if (!strcmp(argv[i], "--seg") && i + 1 < argc) seg = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--warm") && i + 1 < argc) warm = atol(argv[++i]);
+        else if (!strcmp(argv[i], "--trace") && i + 1 < argc) trace = argv[++i];
         else { fprintf(stderr, "unknown option %s\n%s", argv[i], kUsage); return 1; }
     }
+    if (seg <= 0) die("--seg must be positive");
     const std::vector<int32_t> tok = read_i32_all(argv[1]);
+    if (tok.empty()) die("empty timing stream");
     const size_t NT = tok.size();
     check_tokens(tok, m.vocab);
     float *prob; if (posix_memalign((void **)&prob, 64, (size_t)m.vocab_pad * 4 + 64)) die("out of memory");
@@ -553,11 +630,22 @@ static int cmd_time(const Model &m, StepFn fn, State &st, int argc, char **argv)
         ns.push_back((now() - a) * 1e9 / (s1 - s0));
     }
     const double tot = now() - t0; std::vector<double> so = ns; std::sort(so.begin(), so.end());
+    // Export the already collected segment times outside the timed loop.
+    if (trace) {
+        FILE *f = fopen(trace, "w");
+        if (!f) die("cannot open %s", trace);
+        fprintf(f, "start,end,ns_per_token\n");
+        for (size_t i = 0; i < ns.size(); i++) {
+            const size_t start = T0 + i * seg;
+            fprintf(f, "%zu,%zu,%.9f\n", start, std::min(NT, start + seg), ns[i]);
+        }
+        if (ferror(f) || fclose(f)) die("failed to write %s", trace);
+    }
     printf("ygg time n_layers=%d d_state=%d block_size=%d vocab=%d router_depth=%d readout_rank=%d layer_input_rank=%d "
            "tokens=%zu seg=%d ns/token median=%.1f mean=%.1f min=%.1f max=%.1f bytes=%zu thp_kB=%ld "
-           "cpu=%d chk=%.6g\n",
+           "cpu=%d seconds=%.9f chk=%.6g\n",
            m.n_layers, m.n, m.block, m.vocab, m.depth, m.readout_rank, m.layer_input_rank, NT, seg,
-           so[so.size() / 2], tot * 1e9 / (NT - T0), so[0], so.back(), m.bytes, anon_huge_kb(), sched_getcpu(), chk);
+           so[so.size() / 2], tot * 1e9 / (NT - T0), so[0], so.back(), m.bytes, anon_huge_kb(), sched_getcpu(), tot, chk);
     return 0;
 }
 
@@ -565,10 +653,13 @@ int main(int argc, char **argv) {
     if (argc < 3) { fputs(kUsage, stderr); return 1; }
     const std::string mode = argv[1];
     const bool score = mode == "score";
-    if ((mode == "logits" || score) && argc != 7) { fputs(kUsage, stderr); return 1; }
-    if (mode != "logits" && !score && (mode != "time" || argc < 4)) { fputs(kUsage, stderr); return 1; }
+    const bool valid = ((mode == "logits" || score) && argc == 7) || (mode == "bits" && argc == 6)
+                    || (mode == "stream" && argc == 3) || (mode == "time" && argc >= 4);
+    if (!valid) { fputs(kUsage, stderr); return 1; }
     const Model m = load(argv[2]);
     const StepFn fn = dispatch_state(m);
     State st = make_state(m);
+    if (mode == "stream") return cmd_stream(m, fn, st);
+    if (mode == "bits") return cmd_bits(m, fn, st, argv + 2);
     return mode == "time" ? cmd_time(m, fn, st, argc - 2, argv + 2) : cmd_logits_score(m, fn, st, score, argv + 2);
 }

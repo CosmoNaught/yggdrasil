@@ -152,6 +152,13 @@ python cpu/export.py --npz results/enwik8_small.npz --out model.bin
 python cpu/check.py --npz results/enwik8_small.npz --model model.bin
 ```
 
+## Whole-chromosome CPU streaming
+
+The [chr14 benchmark](cpu/streaming/README.md) measures single-thread inference on the full 107.0 Mb
+chromosome and separately on 86.4 Mb of unique Basenji test intervals. It compares per-base surprisal
+with carried state and 1,024-base resets. The workflow includes Slurm scripts for the small and large
+hg38 models, annotation tracks and tables that distinguish measured times from projections.
+
 ## Reproduce
 
 `python -m yggdrasil.train --config <config> --seed <s>` trains one Yggdrasil seed and writes the best validation

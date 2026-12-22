@@ -1,8 +1,0 @@
-model,us_per_base,source
-Yggdrasil large (8-bit),5.8,Table 8
-GRU large,18.9,Table 8
-LSTM large,22.7,Table 8
-Mamba-2 large,41.8,Table 8
-Transformer large,276.2,Table 8
-HyenaDNA large (offline; lower bound),8.3,Table 8
-HyenaDNA large (streaming),7297,Section L

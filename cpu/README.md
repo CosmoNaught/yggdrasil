@@ -28,6 +28,14 @@ windows the kernel stays within 0.02 bits per token of the float model.
 The checkpoint tests read `$YGG_RUNS/enwik8_small.npz` and `$YGG_RUNS/hg38_medium.npz` (default `results/`) and the
 data from `$YGGDRASIL_DATA`.
 
+## Per-base scoring
+
+The [chromosome benchmark](streaming/README.md) uses two commands from this kernel.
+`ygg time` reports the wall time of the inference loop in `seconds` in addition to ns/token.
+`ygg bits model.bin x.u8 reset.u8 out.f32` scores a byte stream using the same double-precision
+log loss as `ygg score`. The first output is NaN. For each subsequent position, the kernel scores
+the target, applies any nonzero reset byte, then consumes the input. The Python analysis masks N targets.
+
 ## Integer scheme
 
 Per layer l the state is `h_l ~ s_l q_l` with `q_l` int8, one scale per layer or, with `--state_scale group`, one per
@@ -59,3 +67,9 @@ has the same interface:
 
 The number of warps and the router levels read per round of loads are tuned per batch size at the first step.
 `cuda_graph=True` captures one step per batch size and replays it.
+
+For bounded-memory scoring, run `cpu/ygg stream model.bin < tokens.u8 > bits.f32 2> memory.csv`.
+The input may be a pipe. The kernel uses stdio buffering, consumes each input in order and never resets.
+The output includes scores for N tokens and a leading NaN. On Linux the CSV records the scorer's
+resident and peak memory in KiB. The optional `time --trace PATH` flag records the per-segment times
+after the timed loop. See [follow-up checks](streaming/README.md#follow-up-checks).

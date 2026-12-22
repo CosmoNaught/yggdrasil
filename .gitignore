@@ -16,3 +16,4 @@ cpu/ygg_simde
 *.egg-info/
 build/
 dist/
+yggdrasil_paper/

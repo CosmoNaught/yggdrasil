@@ -8,7 +8,9 @@ ARCH ?= native
 SIMDE ?= simde
 PYTHON ?= python
 
-ygg: ygg.cpp
+# Keep cross-compiled binaries separate from the host kernel used by local tests.
+ygg ../build/ygg ../build/ygg-online: ygg.cpp
+	@mkdir -p $(@D)
 	$(CXX) $(FLAGS) -march=$(ARCH) -o $@ $<
 
 ygg_simde: ygg.cpp ygg_simde.h
@@ -18,5 +20,5 @@ test: ygg
 	cd .. && YGG=cpu/ygg $(PYTHON) -m unittest cpu/tests/test_kernel.py
 
 clean:
-	rm -f ygg ygg_simde
+	rm -f ygg ygg_simde ../build/ygg ../build/ygg-online
 .PHONY: test clean

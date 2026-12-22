@@ -16,6 +16,8 @@ dependencies = ["numpy>=2.5.4", "pyyaml>=6.0.3"]
 [project.optional-dependencies]
 # Tests.
 dev = ["pytest==8.4.2"]
+# Whole-chromosome CPU benchmark and figures (also install [jax] for checkpoint export).
+streaming = ["pandas>=2.2", "matplotlib>=3.9", "scipy>=1.14", "pybigtools>=0.3", "fsspec[http]"]
 # W&B sweeps and run logging (yggdrasil.sweep, train --wandb true).
 sweep = ["wandb==0.30.0"]
 # Yggdrasil training and inference. On a GPU machine use jax[cuda12]==0.11.2.
